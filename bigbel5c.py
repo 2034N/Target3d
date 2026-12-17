@@ -1,5 +1,36 @@
 """
 =====================================================================
++ bigbel5c - v194: SAFE-SL + BE los van TP1 + groen/rood driehoekje
++
++ v194 FIX 1: SAFE-SL. De SL ligt NOOIT op of binnen de wick van de
++       pullback. Nieuwe functie safe_sl(entry, extreme, direction,
++       atr, coin) wordt OVERAL aangeroepen (de SMC-zone-SL, de
++       fallback-keten pullback-extreme/swing-SL, _open_position en
++       manual_open): SL = extreme -/+ max(0.5 x ATR(14) op 1H,
++       0.8% van de entry), altijd aan de veilige kant toegevoegd
++       (LONG: eronder, SHORT: erboven) en nooit voorbij de entry.
++       ENV: SL_ATR_BUFFER_MULT (default 0.5), SL_MIN_DISTANCE_PCT
++       (default 0.008). De oude min-afstandsregel (0.3 x ATR) is
++       hiermee overbodig: de SAFE-SL-buffer is altijd >= 0.5 x ATR.
++       De 25% max-afstandscap blijft gehandhaafd.
++
++ v194 FIX 2: BE-SL LOS VAN TP1. De break-even-SL (kostenbuffer +
++       gegarandeerde minimale nettowinst ingebakken) wordt niet meer
++       pas na TP1 gezet, maar zodra de prijs voorbij het BE-vloerniveau
++       zit. Elke BE-/trailing-exit sluit daarmee ALTIJD met kleine
++       nettowinst. ENV: BE_SL_ENABLED (default True; de oude
++       BE_SL_AFTER_TP1_ENABLED blijft als fallback geldig).
++
++ v194 FIX 3: DRIEHOEKJEN. LONG-entry = GROEN driehoekje (triangle-up),
++       SHORT-entry = ROOD driehoekje (triangle-down), in de statische
++       renderer EN de plotly-chart.
++
++ STRATEGIE ONGEWIJZIGD (v193): Supertrend + SMC Lite supply/demand-
++       zones + MACD 13/34/9 op 1H, signaal op de laatste gesloten bar,
++       partial-TP, trailing stop met gegarandeerde min-winst-vloer,
++       reconcile, dynamische slippage, risk-based sizing, dagstop.
++
++ =====================================================================
 + bigbel5c - v193: VOLLEDIGE REWRITE - FluidTrades SMC Lite (Pmgjiv)
 +
 + De zone-engine is vervangen: de BigBeluga volume-weighted order
@@ -388,6 +419,17 @@ BE_SL_EXTRA_BUFFER_PCT_ENV   = float(_env_clean("BE_SL_EXTRA_BUFFER_PCT", "0"))
 BE_SL_INCLUDE_PROFIT_MARGIN  = _env_clean("BE_SL_INCLUDE_PROFIT_MARGIN", "True").lower() == "true"
 BE_SL_MAX_ATTEMPTS           = int(_env_clean("BE_SL_MAX_ATTEMPTS", "5"))
 
+# v194: BE-SL niet langer gekoppeld aan TP1 - de BE-SL wordt gezet zodra
+# de prijs voorbij het BE-vloerniveau zit; elke BE-hit = kleine nettowinst.
+BE_SL_ENABLED                = _env_clean("BE_SL_ENABLED",
+                                          "True" if BE_SL_AFTER_TP1_ENABLED
+                                          else "False").lower() == "true"
+
+# v194: SAFE-SL - de SL ligt NOOIT op of binnen de wick van de pullback:
+# buffer = max(SL_ATR_BUFFER_MULT x ATR(14) op 1H, SL_MIN_DISTANCE_PCT x entry)
+SL_ATR_BUFFER_MULT           = float(_env_clean("SL_ATR_BUFFER_MULT", "0.5"))
+SL_MIN_DISTANCE_PCT          = float(_env_clean("SL_MIN_DISTANCE_PCT", "0.008"))
+
 # v189 FIX 2: trailing stop op 1H-schaal i.p.v. vaste %-waardes die voor
 # 1H-bars te krap waren (0,4%/0,3% is binnen 1 bar bereikt en dan direct
 # uitgetrapt):
@@ -565,10 +607,16 @@ class Config:
         self.TP_ZONE_CAP_ENABLED = TP_ZONE_CAP_ENABLED
 
         # v178: break-even-SL met kostenbuffer na TP1
-        self.BE_SL_AFTER_TP1_ENABLED = BE_SL_AFTER_TP1_ENABLED
+        # v194: BE-SL los van TP1 (BE_SL_ENABLED); alias behouden voor compat
+        self.BE_SL_AFTER_TP1_ENABLED = BE_SL_ENABLED
+        self.BE_SL_ENABLED = BE_SL_ENABLED
         self.BE_SL_EXTRA_BUFFER_PCT = max(0.0, BE_SL_EXTRA_BUFFER_PCT_ENV)
         self.BE_SL_INCLUDE_PROFIT_MARGIN = BE_SL_INCLUDE_PROFIT_MARGIN
         self.BE_SL_MAX_ATTEMPTS = max(1, BE_SL_MAX_ATTEMPTS)
+
+        # v194: SAFE-SL-parameters
+        self.SL_ATR_BUFFER_MULT = max(0.1, SL_ATR_BUFFER_MULT)
+        self.SL_MIN_DISTANCE_PCT = max(0.0, SL_MIN_DISTANCE_PCT)
 
         # v189 FIX 2: trailing op 1H-schaal (R-activatie + ATR-afstand)
         self.TRAILING_STOP_ENABLED = TRAILING_STOP_ENABLED
@@ -902,6 +950,44 @@ def round_to_tick(price, tick_size):
 def quantize_price(coin, price):
     tick = CONFIG.get_tick_size(coin)
     return round_to_tick(price, tick)
+
+
+# =====================================================================
+# v194: SAFE-SL - de SL ligt NOOIT op of binnen de wick van de pullback
+# =====================================================================
+def safe_sl(entry, extreme, direction, atr, coin):
+    """
+    extreme = pullback_low (LONG) of pullback_high (SHORT), of de rand
+    van de SMC-zone (demand.bottom / supply.top).
+    Retourneert een SL die NOOIT op de wick ligt.
+
+    De buffer is altijd max(0.5 x ATR(14) op 1H, 0.8% van de entry-prijs)
+    en wordt aan de veilige kant toegevoegd: LONG -> extreme - buffer,
+    SHORT -> extreme + buffer. De SL komt nooit voorbij de entry
+    (LONG: altijd onder, SHORT: altijd boven de entry).
+    Retourneert None bij ongeldige input.
+    """
+    if entry is None or entry <= 0:
+        return None
+    if extreme is None or extreme <= 0 or not np.isfinite(extreme):
+        return None
+    if direction not in ("LONG", "SHORT"):
+        return None
+
+    buf_atr = (safe_float(atr) if atr else 0.0) * CONFIG.SL_ATR_BUFFER_MULT
+    buf_pct = entry * CONFIG.SL_MIN_DISTANCE_PCT
+    buf = max(buf_atr, buf_pct)
+
+    if direction == "LONG":
+        sl = extreme - buf
+        if sl >= entry:                 # nooit boven entry
+            sl = entry - buf
+    else:
+        sl = extreme + buf
+        if sl <= entry:                 # nooit onder entry
+            sl = entry + buf
+
+    return quantize_price(coin, sl)
 
 
 # =====================================================================
@@ -1688,56 +1774,48 @@ def analyse_entry_1h(df, coin=None):
             return bool(touched or (SMC_SIGNAL_ENABLED and near))
 
         def _zone_sl_for(zone, side, ref_price, atr_now, tick_size):
-            """v193 PRIMAIRE SL uit de SMC supply/demand-zone.
+            """v194 PRIMAIRE SL uit de SMC supply/demand-zone via safe_sl.
 
-            LONG : demand_zone.bottom - (ZONE_SL_BUFFER_TICKS * tick_size)
-            SHORT: supply_zone.top   + (ZONE_SL_BUFFER_TICKS * tick_size)
+            LONG : demand_zone.bottom - buffer
+            SHORT: supply_zone.top   + buffer
+            Buffer = max(0.5 x ATR(14) op 1H, 0.8% van de entry) - de SL
+            ligt NOOIT op of binnen de wick van de pullback en nooit
+            voorbij de entry (safe_sl valt terug op entry -/+ buffer).
+            De oude min-afstandsregel (0.3 x ATR) is overbodig: de
+            SAFE-SL-buffer is altijd >= 0.5 x ATR.
 
-            Min-afstandsregel: risk < SL_ZONE_ATR_MIN_MULT * atr_now ->
-            SL wordt naar buiten geschoven tot precies min_risk.
-
-            Retourneert (sl, source) of (None, reden):
-              source = SMC_DEMAND_ZONE / SMC_SUPPLY_ZONE
-              reden  = ZONE_SL_INVALID (SL aan verkeerde kant van de
-                       prijs) of None (geen zone).
+            Retourneert (sl, source) of (None, None) bij geen/ongeldige
+            zone: source = SMC_DEMAND_ZONE / SMC_SUPPLY_ZONE.
             """
             if zone is None:
                 return None, None
-            buf = max(0, CONFIG.ZONE_SL_BUFFER_TICKS) * max(0.0, float(tick_size or 0.0))
-            if side == "bull":
-                sl = float(zone.bottom) - buf
-                if not (sl > 0.0 and sl < ref_price):
-                    return None, "ZONE_SL_INVALID"
-                source = "SMC_DEMAND_ZONE"
-            else:
-                sl = float(zone.top) + buf
-                if not (sl > 0.0 and sl > ref_price):
-                    return None, "ZONE_SL_INVALID"
-                source = "SMC_SUPPLY_ZONE"
-            risk = abs(ref_price - sl)
-            min_risk = max(0.0, CONFIG.SL_ZONE_ATR_MIN_MULT) * max(0.0, float(atr_now or 0.0))
-            if risk < min_risk:
-                sl = ref_price - min_risk if side == "bull" else ref_price + min_risk
+            direction = "LONG" if side == "bull" else "SHORT"
+            extreme = float(zone.bottom) if side == "bull" else float(zone.top)
+            sl = safe_sl(ref_price, extreme, direction, atr_now, coin)
+            if sl is None or sl <= 0:
+                return None, None
+            source = "SMC_DEMAND_ZONE" if side == "bull" else "SMC_SUPPLY_ZONE"
             return float(sl), source
 
         def _resolve_sl_chain(zone, side, sig_bar, ref_price, atr_now,
                               tick_size, pullback_extreme, swing_level):
-            """v193 fallback-keten: 1) SMC-zone-SL, 2) pullback-extreme,
-            3) swing-SL. Retourneert (sl, source) - (None, None) als geen
-            van de bronnen een SL aan de juiste kant van de prijs geeft."""
+            """v194 fallback-keten, ALLES via safe_sl (nooit op de wick):
+            1) SMC-zone-SL, 2) pullback-extreme, 3) swing-SL.
+            Retourneert (sl, source) - (None, None) als geen van de
+            bronnen een geldige SL geeft."""
             sl, src = _zone_sl_for(zone, side, ref_price, atr_now, tick_size)
-            if sl is not None and src != "ZONE_SL_INVALID":
+            if sl is not None:
                 return sl, src
+            direction = "LONG" if side == "bull" else "SHORT"
             if pullback_extreme is not None and pullback_extreme > 0:
-                if side == "bull" and pullback_extreme < ref_price:
-                    return float(pullback_extreme), "PULLBACK_SWING"
-                if side == "bear" and pullback_extreme > ref_price:
-                    return float(pullback_extreme), "PULLBACK_SWING"
+                sl = safe_sl(ref_price, pullback_extreme, direction,
+                             atr_now, coin)
+                if sl is not None:
+                    return float(sl), "PULLBACK_SWING"
             if swing_level is not None and swing_level > 0:
-                if side == "bull" and swing_level < ref_price:
-                    return float(swing_level), "PULLBACK_SWING"
-                if side == "bear" and swing_level > ref_price:
-                    return float(swing_level), "PULLBACK_SWING"
+                sl = safe_sl(ref_price, swing_level, direction, atr_now, coin)
+                if sl is not None:
+                    return float(sl), "PULLBACK_SWING"
             return None, None
 
         def _pullback_extreme(zone, side, sig_bar):
@@ -2035,24 +2113,9 @@ def analyse_entry_1h(df, coin=None):
 # =====================================================================
 # SL (v184: swing-SL volgens BX Trender.pdf)
 # =====================================================================
-def compute_sl_swing(entry, direction, swing_level):
-    """SL onder het meest recente swing low (LONG) / boven het meest
-    recente swing high (SHORT). Retourneert (sl, source, fallback)."""
-    if entry <= 0 or swing_level is None or swing_level <= 0:
-        return None, "NO_SWING_LEVEL", None
-
-    if direction == "LONG":
-        if swing_level >= entry:
-            return None, "SL_ABOVE_ENTRY", None
-    else:
-        if swing_level <= entry:
-            return None, "SL_BELOW_ENTRY", None
-
-    if abs(entry - swing_level) / entry > CONFIG.SL_ABS_MAX_DISTANCE_PCT:
-        return None, "SL_TOO_FAR", None
-
-    # derde waarde dient als fallback-niveau voor handmatige orders
-    return swing_level, "SWING_SL", swing_level
+# =====================================================================
+# SL (v194: safe_sl vervangt de oude swing-SL; zie quantize_price hierboven)
+# =====================================================================
 
 # =====================================================================
 
@@ -2213,7 +2276,7 @@ class Position:
     tp3_done: bool = False
     partial_pnl_usdc: float = 0.0
     partial_count: int = 0
-    be_sl_applied: bool = False             # v178: break-even-SL na TP1 actief
+    be_sl_applied: bool = False             # v194: BE-SL actief (los van TP1)
     be_sl_price: float = 0.0                # v178: break-even-SL-niveau
     be_sl_attempts: int = 0                 # v178: amend-pogingen (LIVE)
     be_sl_pending: bool = False             # v178: wacht op OKX-amend
@@ -3450,8 +3513,8 @@ class ChartRenderer:
                     le_bfe = analysis.get("long_entry_bar_from_end")
                     se_bfe = analysis.get("short_entry_bar_from_end")
                     for bfe, marker, tcol, lbl, above in (
-                            (le_bfe, "^", "#ffd700", "L", False),
-                            (se_bfe, "v", "#ff00ff", "S", True)):
+                            (le_bfe, "^", "#2ecc71", "L", False),
+                            (se_bfe, "v", "#e74c3c", "S", True)):
                         try:
                             bfe = int(bfe) if bfe is not None else None
                         except Exception:
@@ -3728,19 +3791,19 @@ def build_interactive_figure(coin, df, analysis, position=None, view=None):
         if tri_long_x:
             fig.add_trace(go.Scatter(
                 x=tri_long_x, y=tri_long_y, mode="markers+text",
-                marker=dict(symbol="triangle-up", size=13, color="#ffd700",
+                marker=dict(symbol="triangle-up", size=13, color="#2ecc71",
                             line=dict(color="black", width=1)),
                 text=["L"] * len(tri_long_x), textposition="bottom center",
-                textfont=dict(color="#ffd700", size=10),
-                name="LONG entry (L)", hovertemplate="LONG entry %{x}<extra></extra>"), row=1, col=1)
+                textfont=dict(color="#2ecc71", size=10),
+                name="LONG entry (groen)", hovertemplate="LONG entry %{x}<extra></extra>"), row=1, col=1)
         if tri_short_x:
             fig.add_trace(go.Scatter(
                 x=tri_short_x, y=tri_short_y, mode="markers+text",
-                marker=dict(symbol="triangle-down", size=13, color="#ff00ff",
+                marker=dict(symbol="triangle-down", size=13, color="#e74c3c",
                             line=dict(color="black", width=1)),
                 text=["S"] * len(tri_short_x), textposition="top center",
-                textfont=dict(color="#ff00ff", size=10),
-                name="SHORT entry (S)", hovertemplate="SHORT entry %{x}<extra></extra>"), row=1, col=1)
+                textfont=dict(color="#e74c3c", size=10),
+                name="SHORT entry (rood)", hovertemplate="SHORT entry %{x}<extra></extra>"), row=1, col=1)
 
     def _zone_shape(x0, x1, bottom, top, color, dash=None):
         return dict(type="rect", xref="x", yref="y",
@@ -3998,13 +4061,13 @@ class TradingBot:
             f"{c}={p*100:.2f}%" for c, p in self.cfg.RISK_PER_TRADE_PCT_PER_COIN.items()
         ) or "geen"
 
-        self.log(f"Bot gestart (v193 Supertrend + FluidTrades SMC Lite + MACD) - OKX X-PERPS - SINGLE TF (1H) - mode={self.mode} - "
+        self.log(f"Bot gestart (v194 SAFE-SL + BE los van TP1 + Supertrend + FluidTrades SMC Lite + MACD) - OKX X-PERPS - SINGLE TF (1H) - mode={self.mode} - "
                  f"paper=${self.paper_balance:.2f} - live=${self.live_balance:.2f} - "
                  f"fee={config.FEE_RATE*100:.2f}% - "
                  f"PARTIAL-TP={'AAN' if config.PARTIAL_TP_ENABLED else 'UIT'} "
                  f"({config.partial_tp_summary()}) - "
                  f"TP-CAP={'AAN' if config.TP_ZONE_CAP_ENABLED else 'UIT'} - "
-                 f"BE-SL={'AAN' if config.BE_SL_AFTER_TP1_ENABLED else 'UIT'} "
+                 f"BE-SL={'AAN' if config.BE_SL_ENABLED else 'UIT'} (los van TP1) "
                  f"(minwinst={(config.MIN_NET_PROFIT_PCT + config.PROFIT_MARGIN_PCT)*100:.2f}% ingebakken) - "
                  f"TRAIL={'AAN' if config.TRAILING_STOP_ENABLED else 'UIT'} "
                  f"(act={config.TRAILING_ACTIVATION_R:.1f}R, "
@@ -5171,12 +5234,12 @@ class TradingBot:
                 sl_src = sl_source or "PULLBACK_SWING"
                 _fictive_fallback = None
                 if direction == "LONG" and not real_sl < price:
-                    msg = "SL=None (ZONE_SL_INVALID): zone-SL niet onder de entry"
+                    msg = "SL=None (SAFE_SL): zone-SL niet onder de entry"
                     self.log(f"skip {coin}: {msg}")
                     self._record_skip(coin, msg)
                     return
                 if direction == "SHORT" and not real_sl > price:
-                    msg = "SL=None (ZONE_SL_INVALID): zone-SL niet boven de entry"
+                    msg = "SL=None (SAFE_SL): zone-SL niet boven de entry"
                     self.log(f"skip {coin}: {msg}")
                     self._record_skip(coin, msg)
                     return
@@ -5189,19 +5252,19 @@ class TradingBot:
                     self._record_skip(coin, msg)
                     return
             else:
-                # v184 fallback: swing-SL (BX Trender.pdf): SL onder het
-                # meest recente swing low (LONG) / boven het meest
-                # recente swing high (SHORT). supertrend_line bevat hier
-                # het swing-SL-niveau uit de analyse.
-                real_sl, sl_src, _fictive_fallback = compute_sl_swing(
-                    price, direction, supertrend_line)
+                # v194 fallback (handmatige orders zonder setup-SL):
+                # SAFE-SL op het swing-extreme - nooit op de wick.
+                # supertrend_line bevat hier het swing-SL-niveau uit de
+                # analyse (of 0.0 bij handmatige orders zonder swing).
+                real_sl = safe_sl(price, supertrend_line, direction,
+                                  safe_float(atr_value), coin)
+                sl_src = "SWING_SAFE_SL"
+                _fictive_fallback = real_sl
 
                 if real_sl is None:
-                    if sl_src == "NO_SWING_LEVEL":
-                        msg = ("SL=None (NO_SWING_LEVEL): geen geldig swing low/high "
-                               "gevonden - entry geblokkeerd")
-                    else:
-                        msg = f"SL=None ({sl_src})"
+                    msg = (f"SL=None (SAFE_SL): geen geldig extreme voor "
+                           f"{direction} (extreme={supertrend_line}, "
+                           f"atr={safe_float(atr_value)}) - entry geblokkeerd")
                     self.log(f"skip {coin}: {msg}")
                     self._record_skip(coin, msg)
                     return
@@ -5559,7 +5622,12 @@ class TradingBot:
         return max(0.0, min(2.0, progressed / dist_total))
 
     def _ensure_breakeven_sl_locked(self, p, price):
-        """v178: verschuif de SL naar break-even + kostenbuffer na TP1.
+        """v194: verschuif de SL naar break-even + kostenbuffer, LOS van TP1.
+
+        De BE-SL wordt gezet zodra de prijs voorbij het BE-vloerniveau
+        (entry + roundtrip-kosten + gegarandeerde minimale nettowinst)
+        zit. Elke hit op de BE-SL sluit daarmee ALTIJD met kleine
+        nettowinst, ongeacht of TP1 al gevraagd is.
 
         INTACTE GARANTIES:
         - max/min t.o.v. de oude SL: de SL wordt NOOIT slechter.
@@ -5567,11 +5635,9 @@ class TradingBot:
           wordt pas bijgewerkt als dat lukt (geen desync), met retry.
         - PAPER: lokaal sl_price wordt direct bijgewerkt.
         """
-        if not CONFIG.BE_SL_AFTER_TP1_ENABLED:
+        if not CONFIG.BE_SL_ENABLED:
             return
         if getattr(p, "be_sl_applied", False) or getattr(p, "reduce_only", False):
-            return
-        if not getattr(p, "tp1_done", False):
             return
         if p.entry_price <= 0 or p.sl_price <= 0:
             return
@@ -5632,14 +5698,16 @@ class TradingBot:
             p.be_sl_waiting = True
             p.be_sl_wait_reason = (
                 f"wacht: vloer ${format_price(p.coin, new_sl)} ligt boven/te dicht "
-                f"bij prijs ${format_price(p.coin, price)} (TP1 te dichtbij); "
+                f"bij prijs ${format_price(p.coin, price)} (prijs nog niet "
+                f"voorbij de BE-vloer); "
                 f"BE zodra prijs boven de vloer komt")
             return  # wachten; volgende cycle opnieuw proberen
         if p.side == "SHORT" and not (new_sl > price * (1.0 + _eps)):
             p.be_sl_waiting = True
             p.be_sl_wait_reason = (
                 f"wacht: vloer ${format_price(p.coin, new_sl)} ligt onder/te dicht "
-                f"bij prijs ${format_price(p.coin, price)} (SHORT-crash-gevaar); "
+                f"bij prijs ${format_price(p.coin, price)} (prijs nog niet "
+                f"voorbij de BE-vloer); "
                 f"BE zodra prijs onder de vloer komt")
             return  # wachten; volgende cycle opnieuw proberen
         p.be_sl_waiting = False
@@ -6209,8 +6277,9 @@ class TradingBot:
         if price is None:
             return
 
-        # v188: SL uit de swing low/high (manual open)
-        atr_val = 0.0
+        # v194: SAFE-SL ook bij handmatige orders - SL nooit op de wick
+        atr_val = safe_float(atr_wilder(df_1h["high"], df_1h["low"],
+                                        df_1h["close"], 14).iloc[-1])
         swing_sl, _swing_age = swing_sl_level(df_1h, direction, self.cfg.SWING_SL_LOOKBACK)
 
         self._open_position(coin, price, direction, None,
@@ -6397,8 +6466,8 @@ class TradingBot:
                 "reset_daily_stop_on_start": self.cfg.RESET_DAILY_STOP_ON_START,
                 "only_one_direction": self.cfg.ONLY_ONE_DIRECTION_AT_A_TIME,
                 "correlation_max_same_direction": self.cfg.CORRELATION_MAX_SAME_DIRECTION,
-                "sl_mode": "REAL=SMC zone-SL (FluidTrades SMC Lite, 1H; fallback pullback/swing) | BE+MIN-WINST-SL na TP1 | TRAILING STOP (vloer = break-even+minwinst)",
-                "be_sl_after_tp1_enabled": self.cfg.BE_SL_AFTER_TP1_ENABLED,
+                "sl_mode": "REAL=SAFE-SL (1H, nooit op de wick; SMC-zone primair, fallback pullback/swing) | BE+MIN-WINST-SL (los van TP1) | TRAILING STOP (vloer = break-even+minwinst)",
+                "be_sl_after_tp1_enabled": self.cfg.BE_SL_ENABLED,
                 "be_sl_min_profit_guaranteed_pct": (self.cfg.MIN_NET_PROFIT_PCT
                                                      + self.cfg.PROFIT_MARGIN_PCT),
                 "trailing_stop_enabled": self.cfg.TRAILING_STOP_ENABLED,
@@ -7497,8 +7566,8 @@ def main():
     print(f"  ENTRY-BAR    : {CONFIG.ENTRY_BAR_MIN}..{CONFIG.ENTRY_BAR_MAX} bars na het MACD-signaal")
     print(f"  RR           : 1:{CONFIG.RISK_REWARD:.1f}")
     print(f"  TP           : {CONFIG.RISK_REWARD:.1f} x risico | TP1 {CONFIG.PARTIAL_TP_LEVEL_1:.3f}R (50%) / TP2 {CONFIG.PARTIAL_TP_LEVEL_2:.3f}R (25%) / TP3 {CONFIG.RISK_REWARD:.1f}R (rest)")
-    print(f"  SL           : SMC zone-SL (primair, buffer {CONFIG.ZONE_SL_BUFFER_TICKS} tick(s), min {CONFIG.SL_ZONE_ATR_MIN_MULT}xATR, max {CONFIG.SL_ABS_MAX_DISTANCE_PCT*100:.0f}% van entry) | fallback pullback/swing | BE+MIN-WINST na TP1 | trailing")
-    print(f"  BREAK-EVEN   : {'AAN' if CONFIG.BE_SL_AFTER_TP1_ENABLED else 'UIT'} - hit op BE-SL = gegarandeerde minimale nettowinst per coin")
+    print(f"  SL           : SAFE-SL (extreme +/- max({CONFIG.SL_ATR_BUFFER_MULT}xATR(14) 1H, {CONFIG.SL_MIN_DISTANCE_PCT*100:.1f}% van entry), NOOIT op de wick; SMC-zone primair, fallback pullback/swing, max {CONFIG.SL_ABS_MAX_DISTANCE_PCT*100:.0f}% van entry) | BE+MIN-WINST los van TP1 | trailing")
+    print(f"  BREAK-EVEN   : {'AAN' if CONFIG.BE_SL_ENABLED else 'UIT'} - los van TP1; hit op BE-SL = gegarandeerde kleine nettowinst per coin")
     print(f"  TRAILING     : {'AAN' if CONFIG.TRAILING_STOP_ENABLED else 'UIT'} (activatie {CONFIG.TRAILING_ACTIVATION_R:.1f}R, afstand {CONFIG.TRAILING_ATR_MULT:.1f}x ATR(1H), stap {CONFIG.TRAILING_STOP_MIN_STEP_PCT*100:.2f}%)")
     print(f"  SMC-RETEST   : buffer {CONFIG.SMC_RETEST_BUFFER_PCT*100:.1f}% (zone aangeraakt of genaderd)")
     print(f"  PARTIAL-TP   : TP1 @ {CONFIG.PARTIAL_TP_LEVEL_1*100:.0f}% van TP-afstand, TP2 @ {CONFIG.PARTIAL_TP_LEVEL_2*100:.0f}% (verschillende niveaus)")
