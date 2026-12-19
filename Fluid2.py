@@ -1,5 +1,38 @@
 """
 =====================================================================
++ fluidtrades - v198: NETWERK-ROBUSTHEID + SIGNATURE-FIX (BASIS v197)
++
++ Lost de drie gemelde fouten op ZONDER de strategie te wijzigen:
++   1) `Equity $0.00` bij netwerkfout:
++      - fetch_balance/fetch_usd_balance_details geven nu None bij een
++        MISLUKTE fetch (was: {} -> total 0.0 -> live_balance werd 0.0).
++      - _refresh_balance zet live_balance NOOIT op 0.0 bij een mislukte
++        fetch: de laatste-goede equity blijft staan als fallback.
++      - Balans-fetch retryt BALANCE_FETCH_ATTEMPTS (default 3x) met
++        exponentiele backoff.
++   2) `RemoteDisconnected`:
++      - Alle REST-calls lopen via _send_with_retry: NET_REQUEST_ATTEMPTS
++        (default 3) pogingen met backoff + jitter.
++      - Bij connectiefouten (o.a. RemoteDisconnected, stale keep-alive)
++        wordt een VERSE HTTP-session geopend i.p.v. de kapotte
++        keep-alive connectie te hergebruiken (sessie-hergebruik met
++        automatische refresh).
++      - Langere timeouts: connect NET_TIMEOUT_CONNECT_SEC (10s), read
++        NET_TIMEOUT_READ_SEC (30s, was 15s totaal).
++      - Websocket had al heartbeat (ping 20s/timeout 10s) + reconnect
++        met exponentiele backoff; ongewijzigd.
++   3) Coins geskipt door entry-signature:
++      - De signature wordt PAS vastgelegd NA een geslaagde order
++        (was: vooraf gezet, waardoor een mislukte order de coin voor
++        de hele signaal-bar blokkeerde zonder dat er een trade was).
++      - Nieuwe signature-TTL (ENTRY_SIGNATURE_TTL_SEC, default 12u;
++        0 = TTL uit): een verouderde signature blokkeert niet oneindig.
++
++ Nieuwe env-variabelen:
++   NET_REQUEST_ATTEMPTS=3  NET_TIMEOUT_CONNECT_SEC=10
++   NET_TIMEOUT_READ_SEC=30  NET_RETRY_BACKOFF_SEC=1.0
++   BALANCE_FETCH_ATTEMPTS=3  ENTRY_SIGNATURE_TTL_SEC=43200
+=====================================================================
 + fluidtrades - v197: COOLDOWN 300 SECONDEN (VOLLEDIGE REWRITE VAN v196)
 +
 + Wijzigingen t.o.v. v196:
@@ -416,6 +449,9 @@ TRAILING_STOP_MIN_STEP_PCT    = float(_env_clean("TRAILING_STOP_MIN_STEP_PCT", "
 RESET_DAILY_STOP_ON_START = _env_clean("RESET_DAILY_STOP_ON_START", "True").lower() == "true"
 
 COOLDOWN_SEC = int(_env_clean("COOLDOWN_SEC", "300"))  # v197: 5 minuten na close (was 3600)
+# v198: entry-signature verloopt na deze tijd (0 = geen TTL, blokkeert dan
+# oneindig zolang de signaal-bar-signature gelijk blijft)
+ENTRY_SIGNATURE_TTL_SEC = max(0, int(_env_clean("ENTRY_SIGNATURE_TTL_SEC", "43200")))
 SETUP_MAX_AGE_BARS = int(_env_clean("SETUP_MAX_AGE_BARS", "12"))  # v194: verruimd (was 8)
 
 # v182: bevestigingsbar -> entry na minstens ENTRY_BAR_MIN gesloten bars na
@@ -635,6 +671,10 @@ class Config:
 
 
         self.COOLDOWN_SEC = max(0, COOLDOWN_SEC)
+
+        # v198: entry-signature wordt pas NA een geslaagde order gezet en
+        # verloopt na ENTRY_SIGNATURE_TTL_SEC (0 = geen verval).
+        self.ENTRY_SIGNATURE_TTL_SEC = ENTRY_SIGNATURE_TTL_SEC
 
         # v186: signaal op de gesloten bar + realistische liquidatie-MMR
         self.ENTRY_SIGNAL_CLOSED_BAR = ENTRY_SIGNAL_CLOSED_BAR
@@ -2517,6 +2557,20 @@ class OKXTicker:
 NET_BACKOFF_BASE_SEC = float(_os_mod.getenv("NET_BACKOFF_BASE_SEC", "2.0"))
 NET_BACKOFF_MAX_SEC = float(_os_mod.getenv("NET_BACKOFF_MAX_SEC", "300.0"))
 
+# =====================================================================
+# v198 FIX 3: REQUEST-RETRY + LANGERE TIMEOUTS + VERSE SESSION
+#   - _send_with_retry voert NET_REQUEST_ATTEMPTS pogingen uit met backoff.
+#   - Bij connectiefouten (RemoteDisconnected / stale keep-alive) wordt
+#     een verse requests.Session geopend zodat de kapotte connectie niet
+#     opnieuw wordt hergebruikt.
+# =====================================================================
+NET_REQUEST_ATTEMPTS = max(1, int(_os_mod.getenv("NET_REQUEST_ATTEMPTS", "3")))
+NET_TIMEOUT_CONNECT_SEC = float(_os_mod.getenv("NET_TIMEOUT_CONNECT_SEC", "10"))
+NET_TIMEOUT_READ_SEC = float(_os_mod.getenv("NET_TIMEOUT_READ_SEC", "30"))
+NET_RETRY_BACKOFF_SEC = float(_os_mod.getenv("NET_RETRY_BACKOFF_SEC", "1.0"))
+# v198: balans-fetch retryt apart (voorkomt '$0.00 equity' bij een hik)
+BALANCE_FETCH_ATTEMPTS = max(1, int(_os_mod.getenv("BALANCE_FETCH_ATTEMPTS", "3")))
+
 
 class OKXExchange:
     def __init__(self, api_key, api_secret, passphrase):
@@ -2525,12 +2579,8 @@ class OKXExchange:
         self.passphrase = passphrase
         self.base = CONFIG.OKX_REST
         self.base_fallback = CONFIG.OKX_REST_FALLBACK
-        self._session = requests.Session()
-        self._session.headers.update({
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        })
         self._lock = threading.RLock()
+        self._session = self._new_session()
         self._last_balance_error = ""
         self._last_order_error = ""
         self._xperp_instruments: Dict[str, str] = {}
@@ -2557,6 +2607,58 @@ class OKXExchange:
                 log.info(f"OKX REST base gewisseld: {self._active_base} -> {base}")
             self._active_base = base
 
+    def _new_session(self):
+        s = requests.Session()
+        s.headers.update({
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        return s
+
+    def _reset_session(self):
+        """v198: verse HTTP-session. Gooit stale keep-alive-connecties weg
+        die RemoteDisconnected veroorzaken in plaats van ze opnieuw te
+        hergebruiken."""
+        with self._lock:
+            old = self._session
+            self._session = self._new_session()
+        try:
+            old.close()
+        except Exception:
+            pass
+
+    def _send_with_retry(self, method, url, headers=None, body_str=None,
+                         params=None):
+        """v198: REST-request met retry met backoff + langere timeouts.
+
+        Bij connectiefouten (o.a. RemoteDisconnected, stale keep-alive)
+        wordt de session ververst en opnieuw geprobeerd. Gooit de laatste
+        exception als alle pogingen mislukken."""
+        last = None
+        for attempt in range(NET_REQUEST_ATTEMPTS):
+            try:
+                with self._lock:
+                    timeout = (NET_TIMEOUT_CONNECT_SEC, NET_TIMEOUT_READ_SEC)
+                    if method == "GET":
+                        return self._session.get(
+                            url, headers=headers, params=params,
+                            timeout=timeout)
+                    return self._session.post(
+                        url, headers=headers, data=body_str,
+                        timeout=timeout)
+            except (requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout) as e:
+                last = e
+                self._reset_session()
+                if attempt + 1 < NET_REQUEST_ATTEMPTS:
+                    delay = NET_RETRY_BACKOFF_SEC * (2.0 ** attempt)
+                    delay *= (1.0 + _random_mod.random() * 0.25)
+                    time.sleep(delay)
+        if last is not None:
+            raise last
+        raise requests.exceptions.ConnectionError(
+            f"{method} {url} mislukt zonder response")
+
     def _public_get(self, path, params=None):
         # v184: public calls krijgen dezelfde base-failover als private calls,
         # zodat OHLCV/instrument-fetches niet hangen aan de actieve base.
@@ -2566,7 +2668,8 @@ class OKXExchange:
             bases_to_try.append(alt)
         for base in bases_to_try:
             try:
-                r = self._session.get(base + path, params=params or {}, timeout=15)
+                r = self._send_with_retry("GET", base + path,
+                                          params=params or {})
                 if r.status_code != 200:
                     continue
                 j = r.json()
@@ -2726,12 +2829,8 @@ class OKXExchange:
             try:
                 headers = self._sign_headers(method, request_path, body_str)
                 url = base + request_path
-                with self._lock:
-                    if method == "GET":
-                        r = self._session.get(url, headers=headers, timeout=15)
-                    else:
-                        r = self._session.post(url, headers=headers,
-                                                data=body_str, timeout=15)
+                r = self._send_with_retry(method, url, headers=headers,
+                                          body_str=body_str)
                 text = r.text or ""
                 if r.status_code != 200:
                     detail = f"HTTP {r.status_code} @ {base} - {text[:400]}"
@@ -2795,10 +2894,13 @@ class OKXExchange:
         return None
 
     def fetch_balance(self):
+        """v198: None = fetch MISLUKT (netwerk/API-fout), zodat de caller
+        de laatste-goede equity kan behouden in plaats van '$0.00' te zien.
+        {} = lege account (geslaagde call, geen balances)."""
         data = self._private("GET", "/api/v5/account/balance", tag="balance")
-        result = {}
         if not data or data.get("code") != "0":
-            return result
+            return None
+        result = {}
         rows = data.get("data", []) or []
         if not rows:
             return result
@@ -2821,19 +2923,28 @@ class OKXExchange:
                 result[sym] = {"total": eq, "avail": avail, "frozen": frozen}
         return result
 
-    def fetch_usd_balance_details(self) -> Dict[str, float]:
-        bal = self.fetch_balance()
-        if not isinstance(bal, dict):
-            return {"total": 0.0, "avail": 0.0, "frozen": 0.0}
-        for ccy in ("USDC", "USDT", "USD"):
-            if ccy in bal:
-                return {
-                    "total": float(bal[ccy].get("total", 0.0)),
-                    "avail": float(bal[ccy].get("avail", 0.0)),
-                    "frozen": float(bal[ccy].get("frozen", 0.0)),
-                    "ccy": ccy,
-                }
-        return {"total": 0.0, "avail": 0.0, "frozen": 0.0}
+    def fetch_usd_balance_details(self) -> Optional[Dict[str, float]]:
+        """v198: None bij een mislukte fetch; retryt BALANCE_FETCH_ATTEMPTS
+        keer met backoff zodat een tijdelijke netwerkhik niet direct als
+        'equity $0.00' wordt aangezien. Een geslaagde call zonder USDC/USDT/
+        USD-saldo geeft wel een echte nul terug."""
+        for attempt in range(BALANCE_FETCH_ATTEMPTS):
+            bal = self.fetch_balance()
+            if bal is not None:
+                for ccy in ("USDC", "USDT", "USD"):
+                    if ccy in bal:
+                        return {
+                            "total": float(bal[ccy].get("total", 0.0)),
+                            "avail": float(bal[ccy].get("avail", 0.0)),
+                            "frozen": float(bal[ccy].get("frozen", 0.0)),
+                            "ccy": ccy,
+                        }
+                return {"total": 0.0, "avail": 0.0, "frozen": 0.0}
+            if attempt + 1 < BALANCE_FETCH_ATTEMPTS:
+                delay = NET_RETRY_BACKOFF_SEC * (2.0 ** attempt)
+                delay *= (1.0 + _random_mod.random() * 0.25)
+                time.sleep(delay)
+        return None
 
     def fetch_positions(self, instType="FUTURES") -> Optional[List[Dict]]:
         """v175: geeft None terug bij FALENDE call (timeout/netwerk),
@@ -4127,6 +4238,8 @@ class TradingBot:
         # het entry-venster al door een SL is gesloten (de cooldown ving dit
         # niet af bij < COOLDOWN_SEC sinds de vorige entry).
         self._last_entry_signature: Dict[str, str] = {}
+        # v198: timestamp van de signature voor de TTL-verval
+        self._last_entry_signature_ts: Dict[str, float] = {}
 
         self.ex.discover_xperp_instruments()
 
@@ -4164,7 +4277,7 @@ class TradingBot:
             f"{c}={p*100:.2f}%" for c, p in self.cfg.RISK_PER_TRADE_PCT_PER_COIN.items()
         ) or "geen"
 
-        self.log(f"Bot gestart (v196 FluidTrades SMC Lite + UT Bot + WaveTrend) - OKX X-PERPS - SINGLE TF (1H) - mode={self.mode} - "
+        self.log(f"Bot gestart (v198 FluidTrades SMC Lite + UT Bot + WaveTrend) - OKX X-PERPS - SINGLE TF (1H) - mode={self.mode} - "
                  f"paper=${self.paper_balance:.2f} - live=${self.live_balance:.2f} - "
                  f"fee={config.FEE_RATE*100:.2f}% - "
                  f"PARTIAL-TP={'AAN' if config.PARTIAL_TP_ENABLED else 'UIT'} "
@@ -4630,6 +4743,21 @@ class TradingBot:
             return self.live_balance
         try:
             details = self.ex.fetch_usd_balance_details()
+        except Exception as e:
+            details = None
+            self.ex._last_balance_error = str(e)
+        if details is None:
+            # v198: mislukte fetch -> live_balance NOOIT op 0.0 zetten.
+            # Laatste-goede equity blijft staan als fallback, zodat de
+            # MIN_EQUITY-guard, sizing en het dashboard niet ten onrechte
+            # 'Equity $0.00' tonen tijdens een netwerkhik.
+            self.live_balance_last_error = (
+                self.ex._last_balance_error or "balance fetch mislukt")
+            NET_DEDUP.error(
+                "balance:fetch",
+                f"balance ophalen mislukt - laatste-goede equity "
+                f"${self.live_balance:.2f} behouden: {self.live_balance_last_error}")
+        else:
             self.live_balance_details = details
             total = float(details.get("total", 0.0))
             self.live_balance = total
@@ -4643,9 +4771,6 @@ class TradingBot:
                     self._balance_logged = True
             else:
                 self.live_balance_last_error = self.ex._last_balance_error or ""
-        except Exception as e:
-            self.live_balance_last_error = str(e)
-            log.error(f"balance ophalen mislukt: {e}")
         self._balance_last_refresh = now
         return self.live_balance
 
@@ -5227,14 +5352,18 @@ class TradingBot:
                 return
             if not entry.get("ok"):
                 return
-            # v186 (fix 3.8): entry-signature - dezelfde signaal-bar kan niet
-            # tweemaal een entry geven
+            # v186 (fix 3.8) + v198: entry-signature - dezelfde signaal-bar
+            # kan niet tweemaal een entry geven. v198: de check geldt alleen
+            # binnen de signature-TTL en de signature wordt PAS na een
+            # geslaagde order vastgelegd (was: vooraf, waardoor een
+            # mislukte order de coin voor de hele signaal-bar blokkeerde).
             _sig = f"LONG:{entry.get('utbot_sig_ts_long')}"
-            if self._last_entry_signature.get(coin) == _sig:
+            _sig_age = time.time() - self._last_entry_signature_ts.get(coin, 0.0)
+            if (self._last_entry_signature.get(coin) == _sig
+                    and _sig_age < self.cfg.ENTRY_SIGNATURE_TTL_SEC):
                 self.log(f"skip {coin}: LONG reeds geentrant op deze signaal-bar (signature)")
                 self._record_skip(coin, "reeds geentrant op deze signaal-bar")
                 return
-            self._last_entry_signature[coin] = _sig
             zone = entry.get("entry_long_zone")
             self._open_position(
                 coin, price, "LONG", zone,
@@ -5250,6 +5379,13 @@ class TradingBot:
                 signal_bar_offset=entry.get("utbot_sig_bar_long"),
                 zone_sl_30m=sl_zone_long,
             )
+            # v198: signature pas vastzetten NA een geslaagde order
+            if self._has_position(coin):
+                self._last_entry_signature[coin] = _sig
+                self._last_entry_signature_ts[coin] = time.time()
+            else:
+                self.log(f"skip {coin}: LONG order niet uitgevoerd - "
+                         f"signature NIET vastgezet (retry op volgende tick mogelijk)")
             return
 
         if short_entry:
@@ -5258,14 +5394,15 @@ class TradingBot:
                 return
             if not entry.get("ok"):
                 return
-            # v186 (fix 3.8): entry-signature - dezelfde signaal-bar kan niet
-            # tweemaal een entry geven
+            # v186 (fix 3.8) + v198: idem LONG - signature-check met TTL,
+            # vastlegging pas na een geslaagde order.
             _sig = f"SHORT:{entry.get('utbot_sig_ts_short')}"
-            if self._last_entry_signature.get(coin) == _sig:
+            _sig_age = time.time() - self._last_entry_signature_ts.get(coin, 0.0)
+            if (self._last_entry_signature.get(coin) == _sig
+                    and _sig_age < self.cfg.ENTRY_SIGNATURE_TTL_SEC):
                 self.log(f"skip {coin}: SHORT reeds geentrant op deze signaal-bar (signature)")
                 self._record_skip(coin, "reeds geentrant op deze signaal-bar")
                 return
-            self._last_entry_signature[coin] = _sig
             zone = entry.get("entry_short_zone")
             self._open_position(
                 coin, price, "SHORT", zone,
@@ -5281,6 +5418,13 @@ class TradingBot:
                 signal_bar_offset=entry.get("utbot_sig_bar_short"),
                 zone_sl_30m=sl_zone_short,
             )
+            # v198: signature pas vastzetten NA een geslaagde order
+            if self._has_position(coin):
+                self._last_entry_signature[coin] = _sig
+                self._last_entry_signature_ts[coin] = time.time()
+            else:
+                self.log(f"skip {coin}: SHORT order niet uitgevoerd - "
+                         f"signature NIET vastgezet (retry op volgende tick mogelijk)")
             return
 
     def _record_skip(self, coin, msg):
