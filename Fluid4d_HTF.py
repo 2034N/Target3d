@@ -2,7 +2,7 @@
 =====================================================================
 + fluidtrades - v200: HTF-TRENDFILTER (1H ENTRY, 4H EMA50 RICHTING)
 +
-+ Automatische entries worden alleen toegestaan als de EMA50 op de
++ Entries worden alleen toegestaan als de EMA50 op de
 + laatste gesloten 4H-bar in dezelfde richting loopt als de entry.
 + De 1H UT Bot- en WaveTrend-instellingen blijven ongewijzigd.
 +
@@ -5612,19 +5612,18 @@ class TradingBot:
                 self._record_skip(coin, "LIVE short uitgeschakeld")
                 return
 
-            if not force:
-                if df_4h is None:
-                    df_4h, _ = fetch_df_cached_multi(
-                        self.ex, coin, self.cfg.HTF_TREND_TF, self.cfg.FETCH_LIMIT)
-                htf_trend = htf_ema50_direction(df_4h, self.cfg.HTF_EMA_PERIOD)
-                required_direction = 1 if direction == "LONG" else -1
-                if (not htf_trend.get("available")
-                        or htf_trend.get("direction") != required_direction):
-                    msg = (f"HTF: {direction} geblokkeerd (4H EMA50-richting "
-                           f"{htf_trend.get('direction', 0)})")
-                    self.log(f"skip {coin}: {msg}")
-                    self._record_skip(coin, msg)
-                    return
+            if df_4h is None:
+                df_4h, _ = fetch_df_cached_multi(
+                    self.ex, coin, self.cfg.HTF_TREND_TF, self.cfg.FETCH_LIMIT)
+            htf_trend = htf_ema50_direction(df_4h, self.cfg.HTF_EMA_PERIOD)
+            required_direction = 1 if direction == "LONG" else -1
+            if (not htf_trend.get("available")
+                    or htf_trend.get("direction") != required_direction):
+                msg = (f"HTF: {direction} geblokkeerd (4H EMA50-richting "
+                       f"{htf_trend.get('direction', 0)})")
+                self.log(f"skip {coin}: {msg}")
+                self._record_skip(coin, msg)
+                return
 
             cd_remaining = self._cooldown_remaining(coin)
             if cd_remaining > 0 and not force:
@@ -8066,7 +8065,7 @@ def main():
     print()
     print("=" * 70)
     print(f"  Dashboard draait op: http://{CONFIG.DASHBOARD_HOST}:{CONFIG.DASHBOARD_PORT}")
-    print("  v200: automatische entry alleen bij een overeenkomende 4H EMA50-richting; UT Bot/WaveTrend ongewijzigd")
+    print("  v200: entry alleen bij een overeenkomende 4H EMA50-richting; UT Bot/WaveTrend ongewijzigd")
     print("=" * 70)
     print()
 
